@@ -1,6 +1,6 @@
 import json
-import os
-from google import genai
+import logging
+from core.ai import generate_json, AIUnavailable
 from django.utils import timezone
 from datetime import timedelta
 from health.models import PainLog
@@ -24,7 +24,7 @@ def get_progression_level(user):
 
 def get_recently_used_exercise_ids(user, lookback_days=5):
     """Collect exercise IDs used in the last N days to avoid repeats."""
-    cutoff = timezone.now().date() - timedelta(days=lookback_days)
+    cutoff = timezone.localdate() - timedelta(days=lookback_days)
     recent_workouts = CachedWorkout.objects.filter(user=user, date__gte=cutoff)
 
     used_ids = set()
@@ -62,12 +62,19 @@ def get_safe_exercises(user, muscle_group=None, tone='neutral', progression_leve
 
     qs = Exercise.objects.filter(**filters)
 
-    if muscle_group and muscle_group.lower() not in ['full_body', 'general']:
+    if muscle_group == 'light_legs':
+        muscle_group = 'legs'
+    if muscle_group and muscle_group.lower() not in ['full_body', 'general', 'cardio']:
         muscle_qs = qs.filter(muscle_group=muscle_group.lower())
         if muscle_qs.count() >= 4:
             qs = muscle_qs
 
-    qs = qs.filter(equipment__in=['bodyweight', 'dumbbell', 'resistance_band', 'other'])
+    # Respect where they train: home = no equipment, gym = everything.
+    if getattr(user, 'workout_location', 'home') == 'gym':
+        allowed_equipment = ['bodyweight', 'dumbbell', 'barbell', 'kettlebell', 'resistance_band', 'other']
+    else:
+        allowed_equipment = ['bodyweight', 'chair', 'wall', 'floor']
+    qs = qs.filter(equipment__in=allowed_equipment)
 
     # Avoid recently used exercises, but don't let the pool go empty
     if exclude_ids:
@@ -83,7 +90,7 @@ def get_safe_exercises(user, muscle_group=None, tone='neutral', progression_leve
 
 
 def generate_structured_workout(user, muscle_group=None, tone='neutral', missed_count=0):
-    today = timezone.now().date()
+    today = timezone.localdate()
 
     progression_level = get_progression_level(user)
     cache_key = f"{muscle_group or 'full_body'}_{tone}_{missed_count}_{progression_level}"
@@ -96,7 +103,6 @@ def generate_structured_workout(user, muscle_group=None, tone='neutral', missed_
     ).first()
 
     if cached:
-        print(f'✓ Using cached workout for {user.username} — {cache_key}')
         return cached.workout_data
 
     exclude_ids = get_recently_used_exercise_ids(user)
@@ -178,30 +184,68 @@ Rules:
 """
 
     try:
-        client = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt
-        )
-        clean = response.text.strip().replace('```json', '').replace('```', '').strip()
-        result = json.loads(clean)
+        result = generate_json(prompt)
+    except AIUnavailable:
+        return build_workout_from_pool(exercises_pool, muscle_group)
 
-        for ex in result.get('exercises', []):
-            ex['image_url'] = image_lookup.get(ex.get('id'), '')
+    # Keep only exercises that really exist in the pool, so ids are valid for
+    # logging and the model can't invent exercises.
+    pool_by_id = {ex['id']: ex for ex in exercises_pool}
+    clean = []
+    for ex in (result.get('exercises') or []) if isinstance(result, dict) else []:
+        try:
+            ex_id = int(ex.get('id'))
+        except (TypeError, ValueError):
+            continue
+        if ex_id not in pool_by_id:
+            continue
+        ex['id'] = ex_id
+        ex['name'] = pool_by_id[ex_id]['name']
+        ex['image_url'] = image_lookup.get(ex_id, '')
+        ex['sets'] = int(ex.get('sets') or pool_by_id[ex_id]['default_sets'])
+        ex['reps'] = int(ex.get('reps') or pool_by_id[ex_id]['default_reps'])
+        ex['rest_seconds'] = int(ex.get('rest_seconds') or pool_by_id[ex_id]['default_rest_seconds'])
+        clean.append(ex)
 
-        # Save to cache
-        CachedWorkout.objects.create(
-            user=user,
-            date=today,
-            muscle_group=cache_key,
-            workout_data=result
-        )
-        print(f'✓ Cached new workout for {user.username} — {cache_key}')
+    if len(clean) < 3:
+        return build_workout_from_pool(exercises_pool, muscle_group)
 
-        return result
-    except Exception as e:
-        print('WORKOUT GEN ERROR:', str(e))
-        return get_fallback_workout()
+    result['exercises'] = clean
+    result['source'] = 'ai'
+
+    # update_or_create: two quick requests no longer crash on unique_together
+    CachedWorkout.objects.update_or_create(
+        user=user, date=today, muscle_group=cache_key,
+        defaults={'workout_data': result},
+    )
+    return result
+
+
+def build_workout_from_pool(pool, muscle_group=None):
+    """When the AI is down, still return real exercises from the database
+    (with ids and images) instead of the same hard-coded four."""
+    import random
+    picks = random.sample(pool, min(5, len(pool)))
+    return {
+        'muscle_group': muscle_group or 'full_body',
+        'session_title': "Today's Workout",
+        'intensity': 'moderate',
+        'coach_note': "Take it one exercise at a time. You've got this!",
+        'source': 'fallback',
+        'exercises': [
+            {
+                'id': ex['id'],
+                'name': ex['name'],
+                'sets': ex['default_sets'],
+                'reps': ex['default_reps'],
+                'rest_seconds': ex['default_rest_seconds'],
+                'instruction': (ex['instructions'] or '')[:300],
+                'modification': 'Go slower and reduce the range of motion if anything hurts.',
+                'image_url': ex.get('image_url', ''),
+            }
+            for ex in picks
+        ],
+    }
 
 
 def get_fallback_workout():
@@ -210,6 +254,7 @@ def get_fallback_workout():
         "session_title": "Today's Workout",
         "intensity": "moderate",
         "coach_note": "Let's take it one exercise at a time. You've got this!",
+        "source": "fallback",
         "exercises": [
             {"name": "Chair Squat", "sets": 3, "reps": 10, "rest_seconds": 90,
              "image_url": "",

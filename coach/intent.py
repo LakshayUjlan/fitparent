@@ -1,6 +1,8 @@
-import json
-import os
-from google import genai
+from core.ai import generate_json, AIUnavailable
+
+VALID_INTENTS = {'single_workout', 'full_week_plan', 'check_schedule', 'general_question'}
+VALID_MUSCLES = {'chest', 'legs', 'back', 'shoulders', 'arms', 'core', 'full_body', 'cardio'}
+VALID_TONES = {'motivated', 'tired', 'returning_after_gap', 'neutral'}
 
 MUSCLE_KEYWORDS = {
     'chest': ['chest', 'push', 'bench', 'pec'],
@@ -26,13 +28,13 @@ WEEK_KEYWORDS = ['full week', 'week plan', 'weekly', 'whole week', 'weekly plan'
 def classify_intent_locally(message: str) -> dict:
     msg = message.lower()
 
-    # Check schedule intent
-    if any(kw in msg for kw in SCHEDULE_KEYWORDS):
-        return {'intent': 'check_schedule', 'muscle_group': None, 'tone': 'neutral'}
-
-    # Check full week plan intent
+    # Week-plan check MUST come first: "give me a full week plan" contains
+    # "plan", which used to match SCHEDULE_KEYWORDS and never create a plan.
     if any(kw in msg for kw in WEEK_KEYWORDS):
         return {'intent': 'full_week_plan', 'muscle_group': None, 'tone': 'neutral'}
+
+    if any(kw in msg for kw in SCHEDULE_KEYWORDS):
+        return {'intent': 'check_schedule', 'muscle_group': None, 'tone': 'neutral'}
 
     # Detect muscle group
     muscle_group = None
@@ -63,7 +65,6 @@ def classify_intent(message: str) -> dict:
     # (no muscle group detected and not a schedule/week request)
     if result['intent'] == 'single_workout' and result['muscle_group'] is None and result['tone'] == 'neutral':
         try:
-            client = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
             prompt = f"""
 Classify this fitness message. Return ONLY JSON:
 {{"intent": "single_workout" | "full_week_plan" | "check_schedule" | "general_question",
@@ -72,13 +73,13 @@ Classify this fitness message. Return ONLY JSON:
 
 Message: "{message}"
 """
-            response = client.models.generate_content(
-                model='gemini-2.5-flash',
-                contents=prompt
-            )
-            clean = response.text.strip().replace('```json', '').replace('```', '').strip()
-            return json.loads(clean)
-        except Exception as e:
-            print('INTENT ERROR:', str(e))
+            data = generate_json(prompt)
+            return {
+                'intent': data.get('intent') if data.get('intent') in VALID_INTENTS else 'single_workout',
+                'muscle_group': data.get('muscle_group') if data.get('muscle_group') in VALID_MUSCLES else None,
+                'tone': data.get('tone') if data.get('tone') in VALID_TONES else 'neutral',
+            }
+        except (AIUnavailable, AttributeError):
+            pass
 
     return result

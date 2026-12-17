@@ -9,7 +9,7 @@ def get_week_start(d: date) -> date:
 
 
 def reconcile_missed_days(user):
-    today = timezone.now().date()
+    today = timezone.localdate()
     missed = PlannedDay.objects.filter(
         plan__user=user,
         date__lt=today,
@@ -20,7 +20,8 @@ def reconcile_missed_days(user):
 
 
 def get_or_create_weekly_plan(user, split: dict) -> WeeklyPlan:
-    week_start = get_week_start(timezone.now().date())
+    today = timezone.localdate()
+    week_start = get_week_start(today)
     plan, created = WeeklyPlan.objects.get_or_create(
         user=user,
         week_start=week_start
@@ -29,6 +30,10 @@ def get_or_create_weekly_plan(user, split: dict) -> WeeklyPlan:
     if created:
         day_names = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
         for i, day_name in enumerate(day_names):
+            # A plan made mid-week shouldn't count the days already gone as
+            # "missed" (that triggered a false "you missed workouts" message).
+            if week_start + timedelta(days=i) < today:
+                continue
             PlannedDay.objects.create(
                 plan=plan,
                 date=week_start + timedelta(days=i),
@@ -40,7 +45,7 @@ def get_or_create_weekly_plan(user, split: dict) -> WeeklyPlan:
 
 
 def get_today_planned_day(user):
-    today = timezone.now().date()
+    today = timezone.localdate()
     return PlannedDay.objects.filter(
         plan__user=user,
         date=today
@@ -48,7 +53,7 @@ def get_today_planned_day(user):
 
 
 def get_missed_count(user, days=14) -> int:
-    cutoff = timezone.now().date() - timedelta(days=days)
+    cutoff = timezone.localdate() - timedelta(days=days)
     return PlannedDay.objects.filter(
         plan__user=user,
         status='missed',
@@ -57,7 +62,7 @@ def get_missed_count(user, days=14) -> int:
 
 
 def get_schedule_summary(user) -> dict:
-    today = timezone.now().date()
+    today = timezone.localdate()
     week_start = get_week_start(today)
 
     plan = WeeklyPlan.objects.filter(
