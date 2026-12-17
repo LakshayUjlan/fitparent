@@ -41,7 +41,7 @@ class ProgressSummaryView(generics.GenericAPIView):
 
     def get(self, request):
         user = request.user
-        today = timezone.now().date()
+        today = timezone.localdate()
         two_weeks_ago = today - timedelta(days=14)
 
         # Pain averages
@@ -61,14 +61,19 @@ class ProgressSummaryView(generics.GenericAPIView):
         total_sessions = sessions.count()
 
         # Calculate streak
+        # Consecutive days with a completed session, ending today or yesterday.
+        # (Old version counted sessions, so two workouts in a day broke it.)
+        days_done = set(sessions.values_list('date', flat=True))
         streak = 0
-        check_date = today
-        for session in sessions:
-            if session.date == check_date or session.date == check_date - timedelta(days=1):
-                streak += 1
-                check_date = session.date - timedelta(days=1)
-            else:
-                break
+        check_date = today if today in days_done else today - timedelta(days=1)
+        while check_date in days_done:
+            streak += 1
+            check_date -= timedelta(days=1)
+
+        week_start = today - timedelta(days=today.weekday())
+        week_days_done = sorted(
+            (d - week_start).days for d in days_done if week_start <= d <= today
+        )
 
         # Recovery averages
         recovery_logs = RecoveryLog.objects.filter(
@@ -95,6 +100,7 @@ class ProgressSummaryView(generics.GenericAPIView):
         return Response({
             'streak': streak,
             'total_sessions': total_sessions,
+            'week_days_done': week_days_done,  # 0=Mon .. 6=Sun
             'avg_pain': {
                 'knee': round(avg_pain['knee'] or 0, 1),
                 'back': round(avg_pain['back'] or 0, 1),

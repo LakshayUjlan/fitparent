@@ -1,12 +1,15 @@
-import os
 import json
+import logging
+from pathlib import Path
+
 from PIL import Image
-from ultralytics import YOLO
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import permissions
-from google import genai
-from health.models import PainLog
+
+from core.ai import generate_json, AIUnavailable
+
+log = logging.getLogger('fitparent.scan')
 
 EQUIPMENT_MAP = {
     'chair': 'chair',
@@ -26,7 +29,19 @@ EQUIPMENT_MAP = {
     'person': None,
 }
 
-yolo_model = YOLO('yolov8n.pt')
+_yolo_model = None
+WEIGHTS = Path(__file__).resolve().parent.parent / 'yolov8n.pt'
+
+
+def get_yolo():
+    """Load YOLO on first scan instead of at import time, so the whole server
+    doesn't need PyTorch just to start, and the weights path no longer depends
+    on which folder you ran manage.py from."""
+    global _yolo_model
+    if _yolo_model is None:
+        from ultralytics import YOLO
+        _yolo_model = YOLO(str(WEIGHTS))
+    return _yolo_model
 
 
 class ScanEquipmentView(APIView):
@@ -39,8 +54,18 @@ class ScanEquipmentView(APIView):
         if not image_file:
             return Response({'error': 'No image provided'}, status=400)
 
-        image = Image.open(image_file)
-        results = yolo_model(image)
+        try:
+            image = Image.open(image_file).convert('RGB')
+        except Exception:
+            return Response({'error': 'Could not read that image'}, status=400)
+
+        try:
+            results = get_yolo()(image, verbose=False)
+        except ImportError:
+            return Response(
+                {'error': 'Equipment scan needs ultralytics: pip install ultralytics'},
+                status=503,
+            )
 
         detected = []
         for result in results:
@@ -97,17 +122,13 @@ Return ONLY valid JSON, no markdown, no backticks:
 }}
 """
 
+        ai_ok = True
         try:
-            client = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
-            response = client.models.generate_content(
-                model='gemini-2.0-flash',
-                contents=prompt
-            )
-            print('GEMINI RAW:', response.text)
-            clean = response.text.strip().replace('```json', '').replace('```', '').strip()
-            workout_data = json.loads(clean)
-        except Exception as e:
-            print('GEMINI ERROR:', str(e))
+            workout_data = generate_json(prompt)
+            if not isinstance(workout_data, dict) or not workout_data.get('exercises'):
+                raise AIUnavailable('unexpected shape')
+        except AIUnavailable:
+            ai_ok = False
             workout_data = {
                 "equipment_found": detected,
                 "workout_title": "Home Bodyweight Workout",
@@ -121,5 +142,6 @@ Return ONLY valid JSON, no markdown, no backticks:
 
         return Response({
             'detected_equipment': detected,
-            'workout': workout_data
+            'workout': workout_data,
+            'source': 'ai' if ai_ok else 'fallback',
         })

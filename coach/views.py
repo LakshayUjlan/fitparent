@@ -1,11 +1,9 @@
-import os
-from rest_framework_simplejwt.authentication import JWTAuthentication
-import json as json_module
+from django.core.cache import cache
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import permissions
-from google import genai as genai_client
+from core.ai import generate_text, generate_json, AIUnavailable
 from health.models import PainLog, RecoveryLog
 from workouts.models import WorkoutSession
 from .intent import classify_intent
@@ -23,15 +21,13 @@ class CoachMessageView(APIView):
 
     def post(self, request):
         user = request.user
-        today = timezone.now().date()
+        today = timezone.localdate()
 
-        from django.core.cache import cache
         cache_key = f"coach_message_{user.id}_{today}"
 
         cached_message = cache.get(cache_key)
 
         if cached_message:
-            print(f"✓ Using cached coach message for {user.username}")
             return Response({"message": cached_message})
 
         pain_logs = list(PainLog.objects.filter(user=user).order_by('-date')[:3])
@@ -74,22 +70,13 @@ Rules:
 """
 
         try:
-            client = genai_client.Client(api_key=os.getenv('GEMINI_API_KEY'))
-            response = client.models.generate_content(
-                model='gemini-2.0-flash',
-                contents=prompt
-            )
-            message = response.text
-
-            cache.set(
-            cache_key,
-            message,
-            60 * 60 * 6
-            )
-        except Exception as e:
-            print('COACH GEMINI ERROR:', str(e))
+            message = generate_text(prompt)
+            cache.set(cache_key, message, 60 * 60 * 6)
+            source = 'ai'
+        except AIUnavailable:
             message = "You're doing great! Every workout makes you stronger. Today, focus on breathing steadily through each exercise. 💪"
-        return Response({'message': message})
+            source = 'fallback'
+        return Response({'message': message, 'source': source})
 class WorkoutPlanView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -145,15 +132,10 @@ Rules:
 """
 
         try:
-            client = genai_client.Client(api_key=os.getenv('GEMINI_API_KEY'))
-            response = client.models.generate_content(
-                model='gemini-2.5-flash',
-                contents=prompt
-            )
-            clean = response.text.strip().replace('```json', '').replace('```', '').strip()
-            exercises = json_module.loads(clean)
-        except Exception as e:
-            print('WORKOUT PLAN ERROR:', str(e))
+            exercises = generate_json(prompt)
+            if not isinstance(exercises, list) or not exercises:
+                raise AIUnavailable('unexpected shape')
+        except AIUnavailable:
             exercises = [
                 {"name": "Chair Squat", "sets": 3, "reps": 10, "rest_seconds": 90, "instruction": "Sit and stand from chair slowly", "modification": "Hold chair arms for support"},
                 {"name": "Wall Push-up", "sets": 3, "reps": 10, "rest_seconds": 60, "instruction": "Stand facing wall, push slowly", "modification": "Move feet closer to wall"},
@@ -168,12 +150,6 @@ class SmartCoachView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        print("===== SMART COACH HIT =====")
-        print("request.user =", request.user)
-        print("Authorization =", request.headers.get("Authorization"))
-
-        auth = JWTAuthentication()
-        print("authenticate() =", auth.authenticate(request))
         user = request.user
         message = request.data.get('message', '')
 
@@ -202,8 +178,14 @@ class SmartCoachView(APIView):
 
         elif intent == 'full_week_plan':
             split = generate_weekly_split(user)
-            plan = get_or_create_weekly_plan(user, split)
-            workout = generate_structured_workout(user, muscle_group, tone, missed_count)
+            get_or_create_weekly_plan(user, split)
+            # Build today's workout for the muscle group the plan says is today
+            today_plan = get_today_planned_day(user)
+            today_muscle = muscle_group or (today_plan.target_muscle_group if today_plan else None)
+            if today_muscle == 'rest':
+                workout = None
+            else:
+                workout = generate_structured_workout(user, today_muscle, tone, missed_count)
             return Response({
                 'type': 'full_week_plan',
                 'split': split,
@@ -215,12 +197,12 @@ class SmartCoachView(APIView):
             # single_workout or general_question — just give a workout
             today_plan = get_today_planned_day(user)
             effective_muscle = muscle_group or (today_plan.target_muscle_group if today_plan else None)
+            if effective_muscle == 'rest':
+                effective_muscle = None
             workout = generate_structured_workout(user, effective_muscle, tone, missed_count)
-
-            # Mark today as done if they're starting
-            if today_plan and today_plan.status == 'pending':
-                today_plan.status = 'done'
-                today_plan.save()
+            # Today is now marked done only when the session is actually
+            # completed (see workouts.views.CompleteSessionView), not merely
+            # because a workout was generated.
 
             return Response({
                 'type': 'single_workout',
@@ -258,15 +240,13 @@ Rules:
 - If back injury, avoid heavy back day
 - Use only: chest, legs, back, shoulders, arms, core, full_body, cardio, rest
 """
+    allowed = {'chest', 'legs', 'light_legs', 'back', 'shoulders', 'arms', 'core', 'full_body', 'cardio', 'rest'}
+    days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
     try:
-        client = genai_client.Client(api_key=os.getenv('GEMINI_API_KEY'))
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt
-        )
-        clean = response.text.strip().replace('```json', '').replace('```', '').strip()
-        return json_module.loads(clean)
-    except:
+        data = generate_json(prompt)
+        split = {d: (data.get(d) if data.get(d) in allowed else 'rest') for d in days}
+        return split
+    except (AIUnavailable, AttributeError):
         return {
             "monday": "chest",
             "tuesday": "legs",

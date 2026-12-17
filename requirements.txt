@@ -1,0 +1,12 @@
+Django>=5.2,<7
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+django-cors-headers>=4.4
+python-dotenv>=1.0
+google-genai>=1.0
+Pillow>=10.0
+requests>=2.31
+# Only needed for the equipment scan endpoint (pulls in PyTorch, ~1–2 GB):
+ultralytics>=8.3
+# Only needed if you set DB_NAME to use Postgres:
+# psycopg[binary]>=3.1

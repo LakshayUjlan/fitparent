@@ -33,6 +33,10 @@ class CompleteSessionView(APIView):
             session.completed = True
             session.completed_at = timezone.now()
             session.save()
+            from .models import PlannedDay
+            PlannedDay.objects.filter(
+                plan__user=request.user, date=timezone.localdate(), status__in=['pending', 'missed']
+            ).update(status='done', completed_at=timezone.now())
             return Response(WorkoutSessionSerializer(session).data)
         except WorkoutSession.DoesNotExist:
             return Response({'error': 'Session not found'}, status=404)
